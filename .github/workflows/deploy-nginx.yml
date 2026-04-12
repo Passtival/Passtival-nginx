@@ -1,0 +1,190 @@
+name: Deploy Nginx Config
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "nginx/**"
+      - "scripts/**"
+      - "systemd/**"
+      - ".github/workflows/deploy-nginx.yml"
+  workflow_dispatch:
+    inputs:
+      app_path:
+        description: "Deploy path on target EC2"
+        required: false
+        default: "/opt/nginx"
+      systemd_service:
+        description: "Nginx systemd service name"
+        required: false
+        default: "nginx"
+      upstream_endpoints:
+        description: "Comma-separated backend endpoints (host:port,host:port)"
+        required: false
+        default: ""
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ap-northeast-2
+  EC2_TARGET_TAG_KEY: Role
+  EC2_TARGET_TAG_VALUE: nginx
+  DEPLOY_BRANCH: main
+
+jobs:
+  deploy:
+    name: Deploy via SSM
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: main
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@ff717079ee2060e4bcee96c4779b553acc87447c
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Resolve deployment parameters
+        id: params
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APP_PATH="${{ github.event.inputs.app_path || vars.NGINX_APP_PATH || '/opt/nginx' }}"
+          SERVICE_NAME="${{ github.event.inputs.systemd_service || vars.NGINX_SYSTEMD_SERVICE || 'nginx' }}"
+          UPSTREAM_ENDPOINTS="${{ github.event.inputs.upstream_endpoints || secrets.NGINX_UPSTREAM_ENDPOINTS || '' }}"
+
+          if [[ -z "${UPSTREAM_ENDPOINTS}" ]]; then
+            echo "NGINX_UPSTREAM_ENDPOINTS is empty. Set repository secret or workflow input."
+            exit 1
+          fi
+
+          if [[ ! "${UPSTREAM_ENDPOINTS}" =~ ^[A-Za-z0-9._:-]+(,[A-Za-z0-9._:-]+)*$ ]]; then
+            echo "Invalid upstream endpoints format. Expected: host:port,host:port"
+            exit 1
+          fi
+
+          echo "app_path=${APP_PATH}" >> "$GITHUB_OUTPUT"
+          echo "service_name=${SERVICE_NAME}" >> "$GITHUB_OUTPUT"
+          echo "upstream_endpoints=${UPSTREAM_ENDPOINTS}" >> "$GITHUB_OUTPUT"
+
+      - name: Find target EC2 instances
+        id: targets
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          INSTANCE_IDS="$(aws ec2 describe-instances \
+            --region "${AWS_REGION}" \
+            --filters "Name=tag:${EC2_TARGET_TAG_KEY},Values=${EC2_TARGET_TAG_VALUE}" "Name=instance-state-name,Values=running" \
+            --query "Reservations[].Instances[].InstanceId" \
+            --output text)"
+
+          if [[ -z "${INSTANCE_IDS}" || "${INSTANCE_IDS}" == "None" ]]; then
+            echo "No running EC2 instances found with tag ${EC2_TARGET_TAG_KEY}=${EC2_TARGET_TAG_VALUE}"
+            exit 1
+          fi
+
+          echo "instance_ids=${INSTANCE_IDS}" >> "$GITHUB_OUTPUT"
+          echo "Targets: ${INSTANCE_IDS}"
+
+      - name: Build deployment bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          tar czf /tmp/nginx-deploy.tar.gz nginx scripts systemd
+          base64 /tmp/nginx-deploy.tar.gz | tr -d '\n' > /tmp/nginx-deploy.b64
+          fold -w 7000 /tmp/nginx-deploy.b64 > /tmp/nginx-deploy.chunks
+
+      - name: Deploy to EC2 with validation and rollback
+        shell: bash
+        env:
+          INSTANCE_IDS: ${{ steps.targets.outputs.instance_ids }}
+          APP_PATH: ${{ steps.params.outputs.app_path }}
+          SERVICE_NAME: ${{ steps.params.outputs.service_name }}
+          UPSTREAM_ENDPOINTS: ${{ steps.params.outputs.upstream_endpoints }}
+        run: |
+          set -euo pipefail
+
+          commands='[]'
+          add_cmd() {
+            local cmd="$1"
+            commands="$(jq --arg c "$cmd" '. + [$c]' <<< "${commands}")"
+          }
+
+          add_cmd "set -euo pipefail"
+          add_cmd "APP_PATH='${APP_PATH}'"
+          add_cmd "SERVICE_NAME='${SERVICE_NAME}'"
+          add_cmd "UPSTREAM_ENDPOINTS='${UPSTREAM_ENDPOINTS}'"
+          add_cmd "DOMAIN='api.passtival.co.kr'"
+          add_cmd "rm -f /tmp/nginx-deploy.b64 /tmp/nginx-deploy.tar.gz"
+          add_cmd "sudo mkdir -p \"${APP_PATH}\""
+          add_cmd "TS=\$(date +%Y%m%d%H%M%S)"
+          add_cmd "if [ -f /etc/nginx/nginx.conf ]; then sudo cp /etc/nginx/nginx.conf /etc/nginx/nginx.conf.bak.\${TS}; fi"
+          add_cmd "if [ -f /etc/nginx/sites-available/\${DOMAIN}.conf ]; then sudo cp /etc/nginx/sites-available/\${DOMAIN}.conf /etc/nginx/sites-available/\${DOMAIN}.conf.bak.\${TS}; fi"
+          add_cmd "if [ -f /etc/nginx/conf.d/passtival-upstreams.conf ]; then sudo cp /etc/nginx/conf.d/passtival-upstreams.conf /etc/nginx/conf.d/passtival-upstreams.conf.bak.\${TS}; fi"
+
+          while IFS= read -r chunk; do
+            add_cmd "echo '${chunk}' >> /tmp/nginx-deploy.b64"
+          done < /tmp/nginx-deploy.chunks
+
+          add_cmd "base64 -d /tmp/nginx-deploy.b64 > /tmp/nginx-deploy.tar.gz"
+          add_cmd "sudo tar xzf /tmp/nginx-deploy.tar.gz -C \"${APP_PATH}\""
+          add_cmd "sudo mkdir -p \"${APP_PATH}/nginx\""
+          add_cmd ": > \"${APP_PATH}/nginx/upstreams.conf\""
+          add_cmd "IFS=',' read -r -a upstreams <<< \"\${UPSTREAM_ENDPOINTS}\"; for endpoint in \"\${upstreams[@]}\"; do ep=\$(echo \"\${endpoint}\" | xargs); if [ -n \"\${ep}\" ]; then echo \"server \${ep} max_fails=3 fail_timeout=10s;\" >> \"${APP_PATH}/nginx/upstreams.conf\"; fi; done"
+          add_cmd "if [ ! -s \"${APP_PATH}/nginx/upstreams.conf\" ]; then echo 'No valid upstream endpoints generated'; exit 1; fi"
+          add_cmd "if [ -d \"${APP_PATH}/scripts\" ]; then sudo chmod +x \"${APP_PATH}\"/scripts/*.sh; fi"
+          add_cmd "sudo bash \"${APP_PATH}/scripts/install-nginx-config.sh\""
+          add_cmd "if ! sudo nginx -t; then echo 'nginx -t failed; rolling back'; LATEST_MAIN=\$(ls -1t /etc/nginx/nginx.conf.bak.* 2>/dev/null | head -n1 || true); if [ -n \"\${LATEST_MAIN}\" ]; then sudo cp \"\${LATEST_MAIN}\" /etc/nginx/nginx.conf; fi; LATEST_SITE=\$(ls -1t /etc/nginx/sites-available/\${DOMAIN}.conf.bak.* 2>/dev/null | head -n1 || true); if [ -n \"\${LATEST_SITE}\" ]; then sudo cp \"\${LATEST_SITE}\" /etc/nginx/sites-available/\${DOMAIN}.conf; fi; LATEST_UPSTREAM=\$(ls -1t /etc/nginx/conf.d/passtival-upstreams.conf.bak.* 2>/dev/null | head -n1 || true); if [ -n \"\${LATEST_UPSTREAM}\" ]; then sudo cp \"\${LATEST_UPSTREAM}\" /etc/nginx/conf.d/passtival-upstreams.conf; fi; sudo nginx -t; exit 1; fi"
+          add_cmd "sudo systemctl reload \"${SERVICE_NAME}\""
+          add_cmd "sudo systemctl is-active --quiet \"${SERVICE_NAME}\""
+
+          jq -n \
+            --argjson commands "${commands}" \
+            '{commands: $commands, executionTimeout: ["3600"]}' > /tmp/ssm-params.json
+
+          COMMAND_ID="$(aws ssm send-command \
+            --region "${AWS_REGION}" \
+            --document-name "AWS-RunShellScript" \
+            --comment "Deploy nginx config (${GITHUB_SHA})" \
+            --instance-ids ${INSTANCE_IDS} \
+            --parameters file:///tmp/ssm-params.json \
+            --query "Command.CommandId" \
+            --output text)"
+
+          echo "SSM command id: ${COMMAND_ID}"
+
+          for id in ${INSTANCE_IDS}; do
+            echo "Waiting command result for ${id}"
+            aws ssm wait command-executed --region "${AWS_REGION}" --command-id "${COMMAND_ID}" --instance-id "${id}"
+
+            status="$(aws ssm get-command-invocation \
+              --region "${AWS_REGION}" \
+              --command-id "${COMMAND_ID}" \
+              --instance-id "${id}" \
+              --query 'Status' \
+              --output text)"
+
+            echo "Instance ${id} status: ${status}"
+            if [[ "${status}" != "Success" ]]; then
+              aws ssm get-command-invocation \
+                --region "${AWS_REGION}" \
+                --command-id "${COMMAND_ID}" \
+                --instance-id "${id}" \
+                --query '{Status:Status,StandardOutputContent:StandardOutputContent,StandardErrorContent:StandardErrorContent}' \
+                --output json
+              exit 1
+            fi
+          done
+
+          echo "Deployment completed successfully on all targets."

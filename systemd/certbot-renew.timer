@@ -1,0 +1,11 @@
+[Unit]
+Description=Twice-daily Let's Encrypt renewal check
+
+[Timer]
+OnCalendar=*-*-* 03,15:00:00
+RandomizedDelaySec=600
+Persistent=true
+Unit=certbot-renew.service
+
+[Install]
+WantedBy=timers.target
