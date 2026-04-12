@@ -121,7 +121,7 @@ jobs:
             commands="$(jq --arg c "$cmd" '. + [$c]' <<< "${commands}")"
           }
 
-          add_cmd "set -euo pipefail"
+          add_cmd "set -eu"
           add_cmd "APP_PATH='${APP_PATH}'"
           add_cmd "SERVICE_NAME='${SERVICE_NAME}'"
           add_cmd "UPSTREAM_ENDPOINTS='${UPSTREAM_ENDPOINTS}'"
@@ -141,7 +141,7 @@ jobs:
           add_cmd "sudo tar xzf /tmp/nginx-deploy.tar.gz -C \"${APP_PATH}\""
           add_cmd "sudo mkdir -p \"${APP_PATH}/nginx\""
           add_cmd ": > \"${APP_PATH}/nginx/upstreams.conf\""
-          add_cmd "IFS=',' read -r -a upstreams <<< \"\${UPSTREAM_ENDPOINTS}\"; for endpoint in \"\${upstreams[@]}\"; do ep=\$(echo \"\${endpoint}\" | xargs); if [ -n \"\${ep}\" ]; then echo \"server \${ep} max_fails=3 fail_timeout=10s;\" >> \"${APP_PATH}/nginx/upstreams.conf\"; fi; done"
+          add_cmd "OLD_IFS=\"\${IFS}\"; IFS=','; for endpoint in \${UPSTREAM_ENDPOINTS}; do ep=\$(echo \"\${endpoint}\" | xargs); if [ -n \"\${ep}\" ]; then echo \"server \${ep} max_fails=3 fail_timeout=10s;\" >> \"${APP_PATH}/nginx/upstreams.conf\"; fi; done; IFS=\"\${OLD_IFS}\""
           add_cmd "if [ ! -s \"${APP_PATH}/nginx/upstreams.conf\" ]; then echo 'No valid upstream endpoints generated'; exit 1; fi"
           add_cmd "if [ -d \"${APP_PATH}/scripts\" ]; then sudo chmod +x \"${APP_PATH}\"/scripts/*.sh; fi"
           add_cmd "sudo bash \"${APP_PATH}/scripts/install-nginx-config.sh\""
