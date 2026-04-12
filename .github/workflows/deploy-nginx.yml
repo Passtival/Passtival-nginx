@@ -133,7 +133,9 @@ jobs:
           add_cmd "if [ -f /etc/nginx/sites-available/\${DOMAIN}.conf ]; then sudo cp /etc/nginx/sites-available/\${DOMAIN}.conf /etc/nginx/sites-available/\${DOMAIN}.conf.bak.\${TS}; fi"
           add_cmd "if [ -f /etc/nginx/conf.d/passtival-upstreams.conf ]; then sudo cp /etc/nginx/conf.d/passtival-upstreams.conf /etc/nginx/conf.d/passtival-upstreams.conf.bak.\${TS}; fi"
 
-          while IFS= read -r chunk; do
+          add_cmd ": > /tmp/nginx-deploy.b64"
+
+          while IFS= read -r chunk || [[ -n "${chunk}" ]]; do
             add_cmd "echo '${chunk}' >> /tmp/nginx-deploy.b64"
           done < /tmp/nginx-deploy.chunks
 
@@ -166,7 +168,7 @@ jobs:
 
           for id in ${INSTANCE_IDS}; do
             echo "Waiting command result for ${id}"
-            aws ssm wait command-executed --region "${AWS_REGION}" --command-id "${COMMAND_ID}" --instance-id "${id}"
+            aws ssm wait command-executed --region "${AWS_REGION}" --command-id "${COMMAND_ID}" --instance-id "${id}" || true
 
             status="$(aws ssm get-command-invocation \
               --region "${AWS_REGION}" \
